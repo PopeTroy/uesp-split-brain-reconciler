@@ -8,6 +8,32 @@ from typing import Any, Dict, Tuple
 DEFAULT_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
 
 
+def _normalize_url(raw_url: str) -> str:
+    # Convert GitHub blob URLs to raw content URLs
+    if "github.com/" in raw_url and "/blob/" in raw_url:
+        return raw_url.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/")
+    return raw_url
+
+
+def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
+    target_url = _normalize_url(raw_url)
+    req = urllib.request.Request(
+        target_url,
+        headers={"User-Agent": "UESP-Reconciler/1.0", "Accept": "application/json, text/plain, */*"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body_bytes = resp.read()
+        text = body_bytes.decode("utf-8", errors="replace")
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed, f"Fetched JSON object from {target_url}"
+        return {"_items": parsed, "_source_url": target_url}, f"Fetched JSON list from {target_url}"
+    except json.JSONDecodeError:
+        return {"_source_url": target_url, "raw_text": text[:4000]}, f"Fetched non-JSON text from {target_url}"
+
+
 def _parse_via_nvidia_nim(file_path: Path, api_key: str) -> str:
     """Send an image or single-page PDF to nvidia/nemotron-3.5-parse via multipart/form-data."""
     boundary = "----UESPBoundary7MA4YWxkTrZu0gW"
@@ -81,12 +107,16 @@ def _load_xlsx(file_path: Path) -> Dict[str, Any]:
 
 def ingest_node_input(raw_input: str) -> Tuple[Dict[str, Any], str]:
     """
-    Accepts inline JSON OR a path to .json, .csv, .xlsx, .txt, .md, .pdf, .png, .jpg/.jpeg.
+    Accepts inline JSON, HTTP/HTTPS URLs, OR a path to .json, .csv, .xlsx, .txt, .md, .pdf, .png, .jpg/.jpeg.
     Returns (normalized_state_dict, raw_extracted_text_summary).
     """
-    path = Path(raw_input)
+    cleaned = raw_input.strip()
+    if cleaned.startswith(("https://", "http://")):
+        return _fetch_url(cleaned)
+
+    path = Path(cleaned)
     if not path.exists() or not path.is_file():
-        parsed = json.loads(raw_input)
+        parsed = json.loads(cleaned)
         return parsed, json.dumps(parsed)
 
     suffix = path.suffix.lower()
