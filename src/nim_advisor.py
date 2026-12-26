@@ -12,6 +12,48 @@ DEFAULT_DECIDER_MODEL = "perplexity-ai/pplx-decider-v1.3"
 DEFAULT_RERANK_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking"
 DEFAULT_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
 
+PARAMETER_INJECTION_PROMPT = """You are a principal systems architect normalizing two arbitrary subject inputs (Node A and Node B) for a UESP/PRCE Split-Brain Reconciliation diagnostic.
+
+Inputs may be JSON configs, CSV/Excel spreadsheets, PDF text, or OCR output from images.
+
+NODE A ({label_a}):
+{content_a}
+
+NODE B ({label_b}):
+{content_b}
+
+DOMAIN CONTEXT: {domain_context}
+
+Return a single valid JSON object with EXACTLY these keys:
+{{
+  "node_a_params": {{"<canonical_metric_or_field>": <number_or_string>}},
+  "node_b_params": {{"<canonical_metric_or_field>": <number_or_string>}},
+  "direct_comparisons": [
+    {{
+      "parameter": "<canonical_metric_or_field>",
+      "node_a_value": "<value>",
+      "node_b_value": "<value>",
+      "delta_direction": "higher_in_a | higher_in_b | equal | incompatible",
+      "impact": "<one-sentence technical or operational impact>"
+    }}
+  ],
+  "missing_in_a": ["<param>"],
+  "missing_in_b": ["<param>"],
+  "suggested_telemetry": {{
+    "nodes": 1.0,
+    "protocols": 1.0,
+    "filters": 1.0,
+    "efficiency": 1.0,
+    "bottlenecks": 0.0,
+    "corruption": 0.0
+  }}
+}}
+
+Rules:
+- Align synonymous labels across Node A and Node B to the SAME canonical key name (e.g., "Revenue" and "Total Sales" -> "total_revenue").
+- Preserve exact numeric values and units. Do not invent values that are absent from the source; put absent keys in missing_in_a or missing_in_b.
+- Respond with JSON only."""
+
 
 def _build_prompt(report: Any, node_a_label: str, node_b_label: str, domain_context: str) -> str:
     payload = asdict(report) if hasattr(report, "__dataclass_fields__") else report
