@@ -6,7 +6,11 @@ from dataclasses import asdict
 from typing import Any, Dict, Optional
 
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_MODEL = "nvidia/llama-3.1-nemotron-70b-instruct"
+DEFAULT_REASONING_MODEL = "thinkingmachines/inkling-2-mini"
+DEFAULT_DECISION_MODEL = "nvidia/nemotron-3.5-decision-8b"
+DEFAULT_DECIDER_MODEL = "perplexity-ai/pplx-decider-v1.3"
+DEFAULT_RERANK_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking"
+DEFAULT_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
 
 
 def _build_prompt(report: Any, node_a_label: str, node_b_label: str, domain_context: str) -> str:
@@ -28,6 +32,21 @@ def _build_prompt(report: Any, node_a_label: str, node_b_label: str, domain_cont
     )
 
 
+def _post_json(url: str, api_key: str, payload: Dict[str, Any], timeout: int = 30) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def request_nim_advisory(
     report: Any,
     node_a_label: str = "Node A",
@@ -36,18 +55,18 @@ def request_nim_advisory(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     timeout: int = 30,
 ) -> Dict[str, Any]:
-    """
-    Send calculated UESP/PRCE telemetry to NVIDIA NIM Microservices for a
-    2-3 paragraph PhD-level diagnostic review.
-
-    Reads NVIDIA_API_KEY, NVIDIA_BASE_URL, and NVIDIA_MODEL from environment
-    variables (or GitHub Actions secrets).
-    """
-    key = api_key or os.environ.get("NVIDIA_API_KEY", "").strip()
+    key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
     url_base = (base_url or os.environ.get("NVIDIA_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
-    chosen_model = model or os.environ.get("NVIDIA_MODEL", DEFAULT_MODEL)
+    chosen_model = (
+        model
+        or os.environ.get("NVIDIA_MODEL")
+        or os.environ.get("NVIDIA_REASONING_MODEL")
+        or DEFAULT_REASONING_MODEL
+    )
+    effort = reasoning_effort or os.environ.get("NVIDIA_REASONING_EFFORT", "high")
 
     if not key:
         return {
@@ -58,8 +77,7 @@ def request_nim_advisory(
         }
 
     prompt = _build_prompt(report, node_a_label, node_b_label, domain_context)
-    endpoint = f"{url_base}/chat/completions"
-    body = {
+    body: Dict[str, Any] = {
         "model": chosen_model,
         "messages": [
             {
@@ -71,42 +89,62 @@ def request_nim_advisory(
             },
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.25,
-        "max_tokens": 700,
+        "temperature": 1.0 if "inkling" in chosen_model else 0.25,
+        "top_p": 1.0,
+        "max_tokens": 1024,
+        "stream": False,
     }
-
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
+    if "inkling" in chosen_model and effort:
+        body["reasoning_effort"] = effort
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"].strip()
-            return {
-                "status": "ok",
-                "model": chosen_model,
-                "advisory": content,
-            }
+        data = _post_json(f"{url_base}/chat/completions", key, body, timeout=timeout)
+        content = data["choices"][0]["message"]["content"].strip()
+        return {"status": "ok", "model": chosen_model, "advisory": content}
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        return {
-            "status": "error",
-            "model": chosen_model,
-            "reason": f"HTTP {exc.code}: {err_body}",
-            "advisory": None,
-        }
+        return {"status": "error", "model": chosen_model, "reason": f"HTTP {exc.code}: {err_body}", "advisory": None}
     except Exception as exc:  # noqa: BLE001
-        return {
-            "status": "error",
-            "model": chosen_model,
-            "reason": str(exc),
-            "advisory": None,
-        }
+        return {"status": "error", "model": chosen_model, "reason": str(exc), "advisory": None}
+
+
+def request_nim_decision_gate(
+    report: Any,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    endpoint_path: str = "/systemone",
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Optional SystemOne / decider check before applying an LDOW overwrite."""
+    key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
+    url_base = (base_url or os.environ.get("NVIDIA_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+    chosen_model = model or os.environ.get("NVIDIA_DECISION_MODEL", DEFAULT_DECISION_MODEL)
+
+    if not key:
+        return {"status": "skipped", "model": chosen_model, "reason": "NVIDIA_API_KEY is not set."}
+
+    payload_dict = asdict(report) if hasattr(report, "__dataclass_fields__") else report
+    state_summary = (
+        f"Session={payload_dict.get('session_id')} band={payload_dict.get('band')} "
+        f"delta={payload_dict.get('delta')} overwrite_triggered={payload_dict.get('ugpe', {}).get('overwrite_triggered')}"
+    )
+    body = {
+        "model": chosen_model,
+        "state": f"Task: reconcile Node A and Node B.\nProposed action: apply LDOW state overwrite.\n{state_summary}",
+        "questions": {
+            "safe_to_run": {
+                "type": "noul",
+                "instructions": "Is this LDOW reconciliation safe to apply automatically?",
+                "criteria": {
+                    "true": "Bounded drift with verified rollback/audit hash.",
+                    "false": "Unbounded drift or high-risk destructive overwrite.",
+                },
+            }
+        },
+    }
+    try:
+        data = _post_json(f"{url_base}{endpoint_path}", key, body, timeout=timeout)
+        return {"status": "ok", "model": chosen_model, "decision": data}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "model": chosen_model, "reason": str(exc)}
