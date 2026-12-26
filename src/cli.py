@@ -4,6 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict
 
+from src.ingestion import ingest_node_input
 from src.nim_advisor import request_nim_advisory
 from src.reconciler import reconcile_states
 
