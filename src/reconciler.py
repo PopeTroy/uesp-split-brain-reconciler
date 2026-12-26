@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.doc_diff import compare_documents, derive_ugpe_from_diff
 from src.rates import RateMetrics, Snapshot, compute_rates
 from src.ugpe_ldow import UGPEResult, evaluate_ugpe_ldow
 
@@ -114,22 +115,13 @@ def _derive_dataset_telemetry(
         (0.45 * conflict_ratio) + (0.35 * mean_num_drift) + (0.20 * missing_ratio),
     )
 
-    derived: Dict[str, float] = {
-        "nodes": float(max(1, len(node_a) and 1) + max(1, len(node_b) and 1)),
-        "protocols": max(0.1, overlap_ratio),
-        "filters": max(0.1, 1.0 - missing_ratio),
-        "efficiency": max(0.05, 1.0 - value_drift),
-        "bottlenecks": round(conflict_ratio + (0.5 * missing_ratio), 6),
-        "corruption": round(min(1.0, value_drift + (0.15 * type_mismatches)), 6),
-        "f_net": round(total_num_magnitude + (10.0 * len(conflicting_keys)), 6),
-        "p_diss": round((25.0 * conflict_ratio) + (15.0 * missing_ratio), 6),
-        "r_e": round(mean_num_drift * 10.0, 6),
-        "trace_t": round(overlap_ratio * 10.0, 6),
-        "r_q": round((conflict_ratio - missing_ratio) * 5.0, 6),
-        "gamma_phase": round(min(1.0, conflict_ratio + (0.1 * text_mismatches)), 6),
-    }
-
-    # Explicit caller telemetry overrides derived values when provided
+    diff = compare_documents(node_a, node_b)
+    derived = derive_ugpe_from_diff(
+        diff=diff,
+        conflict_ratio=conflict_ratio,
+        missing_ratio=missing_ratio,
+        value_drift=value_drift,
+    )
     derived.update({k: float(v) for k, v in explicit_telemetry.items()})
     return derived, value_drift
 
