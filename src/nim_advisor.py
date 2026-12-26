@@ -55,6 +55,12 @@ Rules:
 - Respond with JSON only."""
 
 
+def _resolve_base_url(base_url: Optional[str]) -> str:
+    env_base = (os.environ.get("NVIDIA_BASE_URL") or "").strip()
+    resolved = (base_url or "").strip() or env_base or DEFAULT_BASE_URL
+    return resolved.rstrip("/")
+
+
 def _build_prompt(report: Any, node_a_label: str, node_b_label: str, domain_context: str) -> str:
     payload = asdict(report) if hasattr(report, "__dataclass_fields__") else report
     return (
@@ -101,7 +107,7 @@ def request_nim_advisory(
     timeout: int = 30,
 ) -> Dict[str, Any]:
     key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
-    url_base = (base_url or os.environ.get("NVIDIA_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+    url_base = _resolve_base_url(base_url)
     chosen_model = (
         model
         or os.environ.get("NVIDIA_MODEL")
@@ -160,7 +166,7 @@ def request_nim_decision_gate(
 ) -> Dict[str, Any]:
     """Optional SystemOne / decider check before applying an LDOW overwrite."""
     key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
-    url_base = (base_url or os.environ.get("NVIDIA_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+    url_base = _resolve_base_url(base_url)
     chosen_model = model or os.environ.get("NVIDIA_DECISION_MODEL", DEFAULT_DECISION_MODEL)
 
     if not key:
