@@ -1,4 +1,4 @@
-name: UESP Reconciler CI
+Name: UESP Reconciler CI
 
 on:
   push:
@@ -95,9 +95,16 @@ jobs:
             ARGS+=(--advise)
           fi
           python -m src.cli "${ARGS[@]}" | tee reconciliation_report.json
-      - name: Upload reconciliation report
-        if: always() && env.INGEST_NODE_A != '' && env.INGEST_NODE_B != ''
+      - name: Install report dependencies
+        run: pip install reportlab python-docx
+      - name: Generate PDF and DOCX reports
+        if: always() && hashFiles('reconciliation_report.json') != ''
+        run: python -m src.report_builder reconciliation_report.json
+      - name: Upload reconciliation artifacts
         uses: actions/upload-artifact@v4
         with:
           name: uesp-reconciliation-report
-          path: reconciliation_report.json
+          path: |
+            reconciliation_report.json
+            reconciliation_report.pdf
+            reconciliation_report.docx
