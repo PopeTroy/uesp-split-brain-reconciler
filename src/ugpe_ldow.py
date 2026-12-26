@@ -173,10 +173,12 @@ def evaluate_ugpe_ldow(
         * c_q
     )
 
-    delta_drift_tot = (
+    delta_drift_tot = _clamp(
         base_delta
         + n_cfg["lambda_n"] * (f_net / (n_cfg["f_ref"] + eps))
-        + q_cfg["lambda_kappa"] * abs(kappa_q)
+        + q_cfg["lambda_kappa"] * abs(kappa_q),
+        0.0,
+        1.0,
     )
 
     overwrite_triggered = (g_ugpe_full < ld_cfg["tau_ugpe"]) or (delta_drift_tot > ld_cfg["delta_max"])
