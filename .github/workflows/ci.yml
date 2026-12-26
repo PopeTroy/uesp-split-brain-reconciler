@@ -5,6 +5,52 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  repository_dispatch:
+    types: [ wordpress_reconcile ]
+  workflow_dispatch:
+    inputs:
+      node_a:
+        description: "Node A inline JSON, repo file path, or ingestion reference"
+        required: true
+        type: string
+      node_b:
+        description: "Node B inline JSON, repo file path, or ingestion reference"
+        required: true
+        type: string
+      label_a:
+        description: "Display label for Node A"
+        required: false
+        default: "Node A"
+        type: string
+      label_b:
+        description: "Display label for Node B"
+        required: false
+        default: "Node B"
+        type: string
+      context:
+        description: "Domain context for ingestion and NIM advisory"
+        required: false
+        default: "General state reconciliation"
+        type: string
+      strategy:
+        description: "Conflict resolution strategy"
+        required: false
+        default: "prefer_b"
+        type: choice
+        options:
+          - prefer_a
+          - prefer_b
+          - manual
+      session_id:
+        description: "Diagnostic session identifier"
+        required: false
+        default: "UESP_WP_001"
+        type: string
+      advise:
+        description: "Run NVIDIA NIM PhD-level advisory"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   test:
@@ -14,6 +60,14 @@ jobs:
       NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
       NVIDIA_BASE_URL: ${{ vars.NVIDIA_BASE_URL }}
       NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL }}
+      INGEST_NODE_A: ${{ github.event.inputs.node_a || github.event.client_payload.node_a || '' }}
+      INGEST_NODE_B: ${{ github.event.inputs.node_b || github.event.client_payload.node_b || '' }}
+      INGEST_LABEL_A: ${{ github.event.inputs.label_a || github.event.client_payload.label_a || 'Node A' }}
+      INGEST_LABEL_B: ${{ github.event.inputs.label_b || github.event.client_payload.label_b || 'Node B' }}
+      INGEST_CONTEXT: ${{ github.event.inputs.context || github.event.client_payload.context || 'General state reconciliation' }}
+      INGEST_STRATEGY: ${{ github.event.inputs.strategy || github.event.client_payload.strategy || 'prefer_b' }}
+      INGEST_SESSION_ID: ${{ github.event.inputs.session_id || github.event.client_payload.session_id || 'UESP_WP_001' }}
+      INGEST_ADVISE: ${{ github.event.inputs.advise || github.event.client_payload.advise || 'false' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,3 +79,25 @@ jobs:
           pip install -r requirements.txt
       - name: Run tests
         run: pytest -v
+      - name: Run ingested reconciliation (WordPress / manual)
+        if: env.INGEST_NODE_A != '' && env.INGEST_NODE_B != ''
+        run: |
+          ARGS=(
+            --node-a "$INGEST_NODE_A"
+            --node-b "$INGEST_NODE_B"
+            --label-a "$INGEST_LABEL_A"
+            --label-b "$INGEST_LABEL_B"
+            --context "$INGEST_CONTEXT"
+            --strategy "$INGEST_STRATEGY"
+            --session-id "$INGEST_SESSION_ID"
+          )
+          if [ "$INGEST_ADVISE" = "true" ]; then
+            ARGS+=(--advise)
+          fi
+          python -m src.cli "${ARGS[@]}" | tee reconciliation_report.json
+      - name: Upload reconciliation report
+        if: always() && env.INGEST_NODE_A != '' && env.INGEST_NODE_B != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: uesp-reconciliation-report
+          path: reconciliation_report.json
