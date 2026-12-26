@@ -10,6 +10,7 @@ from src.rates import RateMetrics, Snapshot, compute_rates
 from src.ugpe_ldow import UGPEResult, evaluate_ugpe_ldow
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "balanced_demo.json"
+METADATA_KEYS = {"_sha256", "_source_file", "_source_url", "_format", "_status", "_error"}
 
 
 def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -79,7 +80,9 @@ def _derive_dataset_telemetry(
     explicit_telemetry: Dict[str, float],
 ) -> Tuple[Dict[str, float], float]:
     """Derive dynamic UGPE/LDOW telemetry directly from Node A vs Node B differences."""
-    all_keys = sorted(set(node_a.keys()) | set(node_b.keys()))
+    all_keys = sorted(
+        (set(node_a.keys()) | set(node_b.keys())) - METADATA_KEYS
+    )
     total = max(1, len(all_keys))
 
     numeric_diffs: List[float] = []
@@ -144,8 +147,8 @@ def reconcile_states(
     cfg = config or load_config()
     tel = telemetry or {}
 
-    keys_a = set(node_a.keys())
-    keys_b = set(node_b.keys())
+    keys_a = set(node_a.keys()) - METADATA_KEYS
+    keys_b = set(node_b.keys()) - METADATA_KEYS
     all_keys = sorted(keys_a | keys_b)
 
     missing_in_a = sorted(keys_b - keys_a)
@@ -169,6 +172,17 @@ def reconcile_states(
             reconciled[key] = node_a[key]
         else:
             reconciled[key] = node_b[key]
+
+    # Preserve provenance metadata in reconciled_state without polluting drift math
+    for meta_key in METADATA_KEYS:
+        if meta_key in node_b and strategy == "prefer_b":
+            reconciled[meta_key] = node_b[meta_key]
+        elif meta_key in node_a and strategy != "prefer_b":
+            reconciled[meta_key] = node_a[meta_key]
+        elif meta_key in node_b:
+            reconciled[meta_key] = node_b[meta_key]
+        elif meta_key in node_a:
+            reconciled[meta_key] = node_a[meta_key]
 
     total = len(all_keys)
     overlap_ratio = 1.0 if total == 0 else len(keys_a & keys_b) / total
