@@ -1,4 +1,4 @@
-Name: UESP Reconciler CI
+name: UESP Reconciler CI
 
 on:
   push:
