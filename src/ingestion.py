@@ -1,6 +1,8 @@
 import csv
+import hashlib
 import json
 import os
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -19,11 +21,65 @@ def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
     target_url = _normalize_url(raw_url)
     req = urllib.request.Request(
         target_url,
-        headers={"User-Agent": "UESP-Reconciler/1.0", "Accept": "application/json, text/plain, */*"},
+        headers={"User-Agent": "UESP-Reconciler/1.0", "Accept": "application/json, application/pdf, text/plain, */*"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
+        content_type = (resp.headers.get("Content-Type") or "").lower()
         body_bytes = resp.read()
-        text = body_bytes.decode("utf-8", errors="replace")
+
+    is_pdf = (
+        target_url.lower().endswith(".pdf")
+        or "application/pdf" in content_type
+        or body_bytes.startswith(b"%PDF-")
+    )
+    if is_pdf:
+        sha256 = hashlib.sha256(body_bytes).hexdigest()
+        filename = Path(target_url.split("?", 1)[0]).name or "remote.pdf"
+        api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+        if api_key:
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                    tmp.write(body_bytes)
+                    tmp_path = Path(tmp.name)
+                extracted = _parse_via_nvidia_nim(tmp_path, api_key)
+                return (
+                    {
+                        "_source_url": target_url,
+                        "_source_file": filename,
+                        "_format": "pdf",
+                        "_sha256": sha256,
+                        "extracted_text": extracted,
+                    },
+                    f"Parsed PDF from {target_url} via nemotron-3.5-parse.",
+                )
+            except Exception as exc:
+                return (
+                    {
+                        "_source_url": target_url,
+                        "_source_file": filename,
+                        "_format": "pdf",
+                        "_sha256": sha256,
+                        "_status": "pdf_parse_error",
+                        "_error": str(exc),
+                    },
+                    f"PDF parse failed for {target_url}: {exc}",
+                )
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        return (
+            {
+                "_source_url": target_url,
+                "_source_file": filename,
+                "_format": "pdf",
+                "_sha256": sha256,
+                "_status": "awaiting_nvidia_api_key",
+            },
+            f"PDF fetched from {target_url} (set NVIDIA_API_KEY to parse via nemotron-3.5-parse).",
+        )
+
+    text = body_bytes.decode("utf-8", errors="replace")
 
     try:
         parsed = json.loads(text)
