@@ -6,7 +6,9 @@ from dataclasses import asdict
 from typing import Any, Dict, Optional
 
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_REASONING_MODEL = "thinkingmachines/inkling-2-mini"
+DEFAULT_REASONING_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_EXTRACTION_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+DEFAULT_EMBED_MODEL = "nvidia/nemotron-3.5-embed-1b"
 DEFAULT_DECISION_MODEL = "nvidia/nemotron-3.5-decision-8b"
 DEFAULT_DECIDER_MODEL = "perplexity-ai/pplx-decider-v1.3"
 DEFAULT_RERANK_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking"
@@ -59,6 +61,19 @@ def _resolve_base_url(base_url: Optional[str]) -> str:
     env_base = (os.environ.get("NVIDIA_BASE_URL") or "").strip()
     resolved = (base_url or "").strip() or env_base or DEFAULT_BASE_URL
     return resolved.rstrip("/")
+
+
+def _extract_message_text(data: Dict[str, Any]) -> tuple[str, Optional[str]]:
+    choices = data.get("choices") or []
+    message = (choices[0].get("message") if choices else None) or {}
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip(), None
+    for key in ("reasoning_content", "reasoning"):
+        fallback = message.get(key)
+        if isinstance(fallback, str) and fallback.strip():
+            return fallback.strip(), f"Used {key} fallback because message.content was empty/null."
+    return "", "Model returned empty/null content and no reasoning text."
 
 
 def _build_prompt(report: Any, node_a_label: str, node_b_label: str, domain_context: str) -> str:
@@ -144,11 +159,18 @@ def request_nim_advisory(
     }
     if "inkling" in chosen_model and effort:
         body["reasoning_effort"] = effort
+    if "nemotron-3.5" in chosen_model:
+        body["chat_template_kwargs"] = {"enable_thinking": True}
 
     try:
         data = _post_json(f"{url_base}/chat/completions", key, body, timeout=timeout)
-        content = data["choices"][0]["message"]["content"].strip()
-        return {"status": "ok", "model": chosen_model, "advisory": content}
+        content, warning = _extract_message_text(data)
+        if not content:
+            return {"status": "error", "model": chosen_model, "reason": warning, "advisory": None}
+        result = {"status": "ok", "model": chosen_model, "advisory": content}
+        if warning:
+            result["warning"] = warning
+        return result
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         return {"status": "error", "model": chosen_model, "reason": f"HTTP {exc.code}: {err_body}", "advisory": None}
