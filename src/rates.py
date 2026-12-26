@@ -38,8 +38,9 @@ def compute_rates(
     min_dt: float = 1e-3,
 ) -> RateMetrics:
     if previous is None:
+        initial_dt = round(max(0.0, current.t_seconds), 6)
         return RateMetrics(
-            dt_seconds=0.0,
+            dt_seconds=initial_dt,
             speed_of_delta=0.0,
             speed_of_change=0.0,
             speed_of_restoration=0.0,
