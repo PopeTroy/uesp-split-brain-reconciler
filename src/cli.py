@@ -30,8 +30,8 @@ def main() -> None:
     parser.add_argument("--advise", action="store_true", help="Call NVIDIA NIM Microservices for a PhD-level review.")
     args = parser.parse_args()
 
-    node_a = _load_json_input(args.node_a)
-    node_b = _load_json_input(args.node_b)
+    node_a, summary_a = ingest_node_input(args.node_a)
+    node_b, summary_b = ingest_node_input(args.node_b)
 
     report = reconcile_states(
         node_a=node_a,
