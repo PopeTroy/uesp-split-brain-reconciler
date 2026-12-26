@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,15 +53,82 @@ def classify_delta(delta: float) -> Tuple[str, str]:
     return "HIGH_DRIFT", "DIMENSIONAL_OVERWRITE_REVIEW"
 
 
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
 def _numeric_vector(state: Dict[str, Any], keys: List[str]) -> List[float]:
     vec: List[float] = []
     for k in keys:
         v = state.get(k, 0.0)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if _is_number(v):
             vec.append(float(v))
         else:
-            vec.append(float(sum(ord(ch) for ch in str(v)) % 100) / 100.0)
+            digest = hashlib.sha256(str(v).encode("utf-8")).digest()
+            vec.append(float(int.from_bytes(digest[:2], "big")) / 65535.0)
     return vec
+
+
+def _derive_dataset_telemetry(
+    node_a: Dict[str, Any],
+    node_b: Dict[str, Any],
+    conflicting_keys: Dict[str, Dict[str, Any]],
+    missing_in_a: List[str],
+    missing_in_b: List[str],
+    overlap_ratio: float,
+    explicit_telemetry: Dict[str, float],
+) -> Tuple[Dict[str, float], float]:
+    """Derive dynamic UGPE/LDOW telemetry directly from Node A vs Node B differences."""
+    all_keys = sorted(set(node_a.keys()) | set(node_b.keys()))
+    total = max(1, len(all_keys))
+
+    numeric_diffs: List[float] = []
+    numeric_magnitudes: List[float] = []
+    text_mismatches = 0
+    type_mismatches = 0
+
+    for key, pair in conflicting_keys.items():
+        a_val = pair.get("node_a")
+        b_val = pair.get("node_b")
+        if _is_number(a_val) and _is_number(b_val):
+            fa, fb = float(a_val), float(b_val)
+            denom = max(abs(fa), abs(fb), 1e-6)
+            numeric_diffs.append(min(1.0, abs(fa - fb) / denom))
+            numeric_magnitudes.append(abs(fa - fb))
+        else:
+            if type(a_val) is not type(b_val):
+                type_mismatches += 1
+            text_mismatches += 1
+
+    conflict_ratio = len(conflicting_keys) / total
+    missing_ratio = (len(missing_in_a) + len(missing_in_b)) / (2.0 * total)
+    mean_num_drift = (sum(numeric_diffs) / len(numeric_diffs)) if numeric_diffs else 0.0
+    total_num_magnitude = sum(numeric_magnitudes)
+
+    # Continuous base drift combining schema asymmetry, conflicts, and numeric divergence
+    value_drift = min(
+        1.0,
+        (0.45 * conflict_ratio) + (0.35 * mean_num_drift) + (0.20 * missing_ratio),
+    )
+
+    derived: Dict[str, float] = {
+        "nodes": float(max(1, len(node_a) and 1) + max(1, len(node_b) and 1)),
+        "protocols": max(0.1, overlap_ratio),
+        "filters": max(0.1, 1.0 - missing_ratio),
+        "efficiency": max(0.05, 1.0 - value_drift),
+        "bottlenecks": round(conflict_ratio + (0.5 * missing_ratio), 6),
+        "corruption": round(min(1.0, value_drift + (0.15 * type_mismatches)), 6),
+        "f_net": round(total_num_magnitude + (10.0 * len(conflicting_keys)), 6),
+        "p_diss": round((25.0 * conflict_ratio) + (15.0 * missing_ratio), 6),
+        "r_e": round(mean_num_drift * 10.0, 6),
+        "trace_t": round(overlap_ratio * 10.0, 6),
+        "r_q": round((conflict_ratio - missing_ratio) * 5.0, 6),
+        "gamma_phase": round(min(1.0, conflict_ratio + (0.1 * text_mismatches)), 6),
+    }
+
+    # Explicit caller telemetry overrides derived values when provided
+    derived.update({k: float(v) for k, v in explicit_telemetry.items()})
+    return derived, value_drift
 
 
 def reconcile_states(
@@ -104,7 +172,19 @@ def reconcile_states(
 
     total = len(all_keys)
     overlap_ratio = 1.0 if total == 0 else len(keys_a & keys_b) / total
-    base_delta = 0.0 if total == 0 else abs(overlap_ratio - (matching_count / total))
+
+    derived_tel, value_drift = _derive_dataset_telemetry(
+        node_a=node_a,
+        node_b=node_b,
+        conflicting_keys=conflicting_keys,
+        missing_in_a=missing_in_a,
+        missing_in_b=missing_in_b,
+        overlap_ratio=overlap_ratio,
+        explicit_telemetry=tel,
+    )
+
+    schema_gap = 0.0 if total == 0 else abs(overlap_ratio - (matching_count / total))
+    base_delta = min(1.0, 0.5 * schema_gap + 0.5 * value_drift)
 
     state_vec = _numeric_vector(node_a, all_keys)
     target_vec = _numeric_vector(reconciled, all_keys)
@@ -114,7 +194,7 @@ def reconcile_states(
         base_delta=base_delta,
         state_vec=state_vec,
         target_vec=target_vec,
-        telemetry=tel,
+        telemetry=derived_tel,
         cfg=cfg,
     )
 
@@ -156,11 +236,3 @@ def reconcile_states(
         rates=rates,
         audit_hash=_compute_hash(audit_payload),
     )
-
-
-if __name__ == "__main__":
-    sample_a = {"region": "za-gauteng", "version": 1.2, "max_nodes": 10, "legacy_flag": 1}
-    sample_b = {"region": "za-gauteng", "version": 1.3, "max_nodes": 12, "new_mode": 1}
-
-    report = reconcile_states(sample_a, sample_b, strategy="prefer_b", session_id="UESP_DEMO_1054")
-    print(json.dumps(asdict(report), indent=2))
