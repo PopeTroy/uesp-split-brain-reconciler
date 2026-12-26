@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -22,6 +23,46 @@ def _truncate(val: Any, limit: int = 160) -> str:
     if text.startswith("%PDF-"):
         return "[Raw PDF binary omitted — enable parser for extracted content]"
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _sanitize_advisory(text: str) -> str:
+    """Strip scratchpad/thinking preambles and meta-outlines emitted by reasoning models."""
+    cleaned = text.strip()
+    if not cleaned:
+        return cleaned
+
+    markers = [
+        r"(?im)^structure:\s*paragraph\s*1\b.*",
+        r"(?im)^check constraints:.*",
+        r"(?im)^let'?s write \d+ paragraphs.*",
+    ]
+    for pattern in markers:
+        cleaned = re.sub(pattern, "", cleaned).strip()
+
+    lines = cleaned.splitlines()
+    filtered: List[str] = []
+    skip_prefixes = (
+        "the user wants ",
+        "i need to act as ",
+        "key telemetry to use:",
+        "key telemetry data:",
+        "tasks:",
+        "constraints:",
+        "paragraph 1:",
+        "paragraph 2:",
+        "paragraph 3:",
+        "let me draft ",
+    )
+    for ln in lines:
+        low = ln.strip().lower()
+        if any(low.startswith(p) for p in skip_prefixes):
+            continue
+        if low.startswith("- ") and (":" in low[:40] or "shi_curv" in low or "tti_score" in low):
+            continue
+        filtered.append(ln)
+
+    result = "\n".join(filtered).strip()
+    return result or text.strip()
 
 
 def _load_report(json_path: Path) -> Dict[str, Any]:
@@ -157,10 +198,11 @@ def build_pdf(report: Dict[str, Any], out_path: Path) -> None:
     if nim:
         status = nim.get("status", "unknown")
         model = nim.get("model", "N/A")
-        advisory = nim.get("advisory") or nim.get("reason") or "No advisory text returned."
+        raw_advisory = nim.get("advisory") or nim.get("reason") or "No advisory text returned."
+        advisory = _sanitize_advisory(str(raw_advisory)) if nim.get("advisory") else str(raw_advisory)
         story.append(Paragraph(f"<b>Status:</b> {status}  |  <b>Model:</b> {model}", body_style))
         story.append(Spacer(1, 4))
-        story.append(Paragraph(str(advisory).replace("\n", "<br/>"), body_style))
+        story.append(Paragraph(advisory.replace("\n", "<br/>"), body_style))
     else:
         story.append(Paragraph("AI advisory was not requested for this run.", body_style))
 
@@ -260,8 +302,10 @@ def build_docx(report: Dict[str, Any], out_path: Path) -> None:
 
     doc.add_heading("5. PhD-Level AI Advisory (NVIDIA NIM)", level=1)
     if nim:
+        raw_advisory = nim.get("advisory") or nim.get("reason") or "No advisory text returned."
+        advisory = _sanitize_advisory(str(raw_advisory)) if nim.get("advisory") else str(raw_advisory)
         doc.add_paragraph(f"Status: {nim.get('status', 'unknown')} | Model: {nim.get('model', 'N/A')}")
-        doc.add_paragraph(str(nim.get("advisory") or nim.get("reason") or "No advisory text returned."))
+        doc.add_paragraph(advisory)
     else:
         doc.add_paragraph("AI advisory was not requested for this run.")
 
