@@ -18,6 +18,7 @@ def _clamp(value: float, low: float, high: float) -> float:
 @dataclass
 class UGPEResult:
     shi_curv: float
+    tti_score: float
     psi_therm: float
     synthesis_a: float
     s_omega: float
@@ -87,12 +88,10 @@ def compute_s_omega(
     b_d = float(telemetry.get("b_d", tr_cfg["b_d"]))
     delta_s_r = float(telemetry.get("delta_s_r", tr_cfg["delta_s_r"]))
 
-    dt = tau / steps
     integrand = (
         (1.0 / (b_d + (1.0 - _clamp(tti, 0.0, 1.0)) + eps))
         * (144000.0 / (abs(delta_s_r) + abs(base_delta) + eps))
     )
-    # Bounded trapezoidal-style accumulation over horizon tau
     raw = integrand * tau * 0.5 * (steps / (steps + 1.0))
     return _clamp(math.tanh(raw / 1e5) * 8.0, -8.0, 8.0)
 
@@ -192,7 +191,6 @@ def evaluate_ugpe_ldow(
         1.0,
     )
 
-    # Align vector lengths safely for guarded LDOW transition
     n_dim = max(len(state_vec), len(target_vec))
     next_state: List[float] = []
     for i in range(n_dim):
@@ -206,6 +204,7 @@ def evaluate_ugpe_ldow(
 
     return UGPEResult(
         shi_curv=round(shi_curv, 6),
+        tti_score=round(tti, 6),
         psi_therm=round(psi_therm, 6),
         synthesis_a=round(synthesis_a, 6),
         s_omega=round(s_omega, 6),
