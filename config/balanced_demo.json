@@ -1,0 +1,53 @@
+{
+  "eps": 1e-6,
+  "thermo": {
+    "w_cool": 0.4,
+    "w_gamma": 0.35,
+    "w_ctl": 0.25,
+    "p_cool_max": 100.0,
+    "gamma_max": 10.0,
+    "c_ctl_max": 10.0,
+    "w_kappa": 0.2
+  },
+  "synthesis": {
+    "node_angel_sum": 144000.0,
+    "demon_sin_sum": 1000.0,
+    "church_factor": 1.0,
+    "t_decay": 1.0,
+    "s_frag": 1.0
+  },
+  "trajectory": {
+    "horizon_tau": 1.0,
+    "steps": 16,
+    "b_d": 0.2,
+    "delta_s_r": 0.5,
+    "lambda_omega": 0.25
+  },
+  "newton": {
+    "gamma_n": 0.5,
+    "beta_n": 0.5,
+    "f_ref": 100.0,
+    "p_ref": 100.0,
+    "lambda_n": 0.1
+  },
+  "einstein": {
+    "alpha_e": 1.0,
+    "lambda_cosmo": 0.0,
+    "kappa_e": 1.0,
+    "s_scale": 10.0
+  },
+  "quantum": {
+    "beta_q": 1.0,
+    "beta_phi": 0.5,
+    "r_ref": 10.0,
+    "eta_q": 0.2,
+    "lambda_kappa": 0.15,
+    "mu_kappa": 0.25
+  },
+  "ldow": {
+    "alpha_base": 0.35,
+    "gamma_safe": 1.0,
+    "tau_ugpe": 0.2,
+    "delta_max": 0.45
+  }
+}
