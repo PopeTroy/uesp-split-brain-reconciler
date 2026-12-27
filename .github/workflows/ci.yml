@@ -79,7 +79,7 @@ jobs:
           pip install -r requirements.txt
       - name: Run tests
         run: pytest -v
-      - name: Run ingested reconciliation (WordPress / manual)
+      - name: Reconcile states
         if: env.INGEST_NODE_A != '' && env.INGEST_NODE_B != ''
         run: |
           ARGS=(
@@ -90,17 +90,27 @@ jobs:
             --context "$INGEST_CONTEXT"
             --strategy "$INGEST_STRATEGY"
             --session-id "$INGEST_SESSION_ID"
+            --out reconciliation_report.json
           )
           if [ "$INGEST_ADVISE" = "true" ]; then
             ARGS+=(--advise)
           fi
-          python -m src.cli "${ARGS[@]}" | tee reconciliation_report.json
+          python -m src.cli "${ARGS[@]}"
+      - name: Verify report JSON before rendering
+        if: always()
+        run: |
+          ls -la reconciliation_report.json || true
+          head -c 300 reconciliation_report.json || true
+          echo ""
       - name: Install report dependencies
+        if: always()
         run: pip install reportlab python-docx
-      - name: Generate PDF and DOCX reports
-        if: always() && hashFiles('reconciliation_report.json') != ''
-        run: python -m src.report_builder reconciliation_report.json
+      - name: Build PDF and DOCX reports
+        if: always()
+        run: |
+          python -m src.report_builder reconciliation_report.json
       - name: Upload reconciliation artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: uesp-reconciliation-report
