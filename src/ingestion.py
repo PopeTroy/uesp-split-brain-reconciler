@@ -10,7 +10,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
+try:
+    import requests  # type: ignore
+except ImportError:  # pragma: no cover
+    requests = None  # type: ignore
 
 DEFAULT_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_QWEN_MODEL = "qwen/qwen4-35b-a3b"
@@ -127,9 +130,19 @@ def parse_document_with_qwen(
     last_err = ""
     for attempt in range(retries + 1):
         try:
-            resp = requests.post(chat_url, headers=headers, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
+            if requests is not None:
+                resp = requests.post(chat_url, headers=headers, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                data = resp.json()
+            else:
+                req = urllib.request.Request(
+                    chat_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
             msg = ((data.get("choices") or [{}])[0]).get("message") or {}
             extracted = str(msg.get("content") or "").strip()
             if extracted:
