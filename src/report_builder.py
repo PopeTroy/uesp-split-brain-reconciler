@@ -8,7 +8,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 PURPLE = colors.HexColor("#7851A9")
 NEON_PURPLE = colors.HexColor("#BC13FE")
@@ -193,6 +193,33 @@ def build_pdf(report: Dict[str, Any], out_path: Path) -> None:
     else:
         story.append(Paragraph("No conflicting keys detected between Node A and Node B.", body_style))
 
+    # 4b. Forensic Exhibits
+    exhibits = report.get("exhibits", [])
+    if exhibits:
+        story.append(Paragraph("4b. Forensic Exhibits (Side-by-Side &amp; Pixel Diff)", h2_style))
+        for ex in exhibits:
+            sbs_path = Path(ex.get("side_by_side_path", ""))
+            if sbs_path.exists():
+                story.append(
+                    Paragraph(
+                        f"<b>{ex.get('label', 'Exhibit')}</b> — Page {int(ex.get('page_index', 0)) + 1} "
+                        f"| Pixel Drift: {float(ex.get('diff_pixel_ratio', 0.0)) * 100:.2f}% "
+                        f"| Exhibit A SHA-256: {str(ex.get('sha256', {}).get('exhibit_a', ''))[:16]}...",
+                        body_style,
+                    )
+                )
+                story.append(RLImage(str(sbs_path), width=178 * mm, height=70 * mm, kind="proportional"))
+                story.append(Spacer(1, 6))
+
+    # 4c. Orchestration Models Registry (Parsing & Advisory)
+    models_used = report.get("models_used", {})
+    if models_used:
+        story.append(Paragraph("4c. Parsing &amp; Report Orchestration Models", h2_style))
+        model_rows = [["Role / Lane", "Model / Endpoint"]]
+        for role, model_id in models_used.items():
+            model_rows.append([str(role), str(model_id)])
+        story.append(_styled_table(model_rows, [64 * mm, 114 * mm]))
+
     # 5. NVIDIA NIM Advisory
     story.append(Paragraph("5. PhD-Level AI Advisory (NVIDIA NIM)", h2_style))
     if nim:
@@ -299,6 +326,31 @@ def build_docx(report: Dict[str, Any], out_path: Path) -> None:
             cells[2].text = _truncate(pair.get("node_b", ""))
     else:
         doc.add_paragraph("No conflicting keys detected between Node A and Node B.")
+
+    exhibits = report.get("exhibits", [])
+    if exhibits:
+        doc.add_heading("4b. Forensic Exhibits (Side-by-Side & Pixel Diff)", level=1)
+        for ex in exhibits:
+            sbs_path = Path(ex.get("side_by_side_path", ""))
+            doc.add_paragraph(
+                f"{ex.get('label', 'Exhibit')} — Page {int(ex.get('page_index', 0)) + 1} "
+                f"| Pixel Drift: {float(ex.get('diff_pixel_ratio', 0.0)) * 100:.2f}% "
+                f"| Exhibit A SHA-256: {str(ex.get('sha256', {}).get('exhibit_a', ''))[:16]}..."
+            )
+            if sbs_path.exists():
+                doc.add_picture(str(sbs_path))
+
+    models_used = report.get("models_used", {})
+    if models_used:
+        doc.add_heading("4c. Parsing & Report Orchestration Models", level=1)
+        tm = doc.add_table(rows=1, cols=2)
+        tm.style = "Table Grid"
+        tm.rows[0].cells[0].text = "Role / Lane"
+        tm.rows[0].cells[1].text = "Model / Endpoint"
+        for role, model_id in models_used.items():
+            cells = tm.add_row().cells
+            cells[0].text = str(role)
+            cells[1].text = str(model_id)
 
     doc.add_heading("5. PhD-Level AI Advisory (NVIDIA NIM)", level=1)
     if nim:
