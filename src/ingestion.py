@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,13 +225,29 @@ def _normalize_url(raw_url: str) -> str:
 
 def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
     target_url = _normalize_url(raw_url)
-    req = urllib.request.Request(
-        target_url,
-        headers={"User-Agent": "UESP-Reconciler/1.0", "Accept": "application/json, application/pdf, text/plain, */*"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        content_type = (resp.headers.get("Content-Type") or "").lower()
-        body_bytes = resp.read()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; UESP-Reconciler/1.0)",
+        "Accept": "application/json, application/pdf, text/plain, */*",
+    }
+    token = os.environ.get("INGEST_AUTH_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(target_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            body_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_msg = f"HTTP {exc.code} {exc.reason} fetching {target_url}"
+        return (
+            {
+                "_source_url": target_url,
+                "_status": f"http_{exc.code}",
+                "_error": err_msg,
+            },
+            err_msg,
+        )
 
     is_pdf = (
         target_url.lower().endswith(".pdf")
