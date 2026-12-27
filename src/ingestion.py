@@ -1,13 +1,157 @@
+import base64
 import csv
 import hashlib
+import io
 import json
 import os
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+import requests
+
+DEFAULT_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+DEFAULT_QWEN_MODEL = "qwen/qwen4-35b-a3b"
 DEFAULT_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
+
+
+def _local_pdf_text_fallback(pdf_bytes: bytes) -> str:
+    """Fast local extraction for text-based PDFs before invoking vision OCR."""
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        return "\n\n".join(p for p in pages if p).strip()
+    except Exception:
+        return ""
+
+
+def _render_pdf_pages_to_png_base64(pdf_bytes: bytes, max_pages: int = 4) -> List[str]:
+    """Optional page renderer for scanned PDFs; returns empty list if renderer is unavailable."""
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+
+        pdf = pdfium.PdfDocument(pdf_bytes)
+        images: List[str] = []
+        for idx in range(min(len(pdf), max_pages)):
+            bitmap = pdf[idx].render(scale=1.5)
+            pil_img = bitmap.to_pil()
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+        return images
+    except Exception:
+        return []
+
+
+def parse_document_with_qwen(
+    doc_bytes: bytes,
+    filename: str = "document.pdf",
+    mime_type: str = "application/pdf",
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: int = 90,
+    retries: int = 2,
+    enable_thinking: bool = False,
+) -> Dict[str, Any]:
+    """Parse PDFs/tables/images using local text first, then Qwen4-35B-A3B vision chat."""
+    if mime_type == "application/pdf":
+        local_text = _local_pdf_text_fallback(doc_bytes)
+        if len(local_text) >= 40:
+            return {
+                "extracted_text": local_text,
+                "_status": "ok_local_pypdf",
+                "_format": "pdf",
+                "_source_file": filename,
+            }
+        b64_images = _render_pdf_pages_to_png_base64(doc_bytes)
+        image_urls = [f"data:image/png;base64,{b64}" for b64 in b64_images]
+    else:
+        local_text = ""
+        b64 = base64.b64encode(doc_bytes).decode("ascii")
+        image_urls = [f"data:{mime_type};base64,{b64}"]
+
+    key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
+    if not key:
+        return {
+            "extracted_text": local_text,
+            "_status": "awaiting_nvidia_api_key",
+            "_error": "No local text found and NVIDIA_API_KEY is not set.",
+            "_format": mime_type,
+            "_source_file": filename,
+        }
+
+    if not image_urls:
+        return {
+            "extracted_text": local_text,
+            "_status": "pdf_parse_error",
+            "_error": "PDF has no extractable text and could not be rendered to images for Qwen.",
+            "_format": "pdf",
+            "_source_file": filename,
+        }
+
+    chat_url = f"{(base_url or os.environ.get('NVIDIA_BASE_URL') or 'https://integrate.api.nvidia.com/v1').rstrip('/')}/chat/completions"
+    chosen_model = (model or os.environ.get("NVIDIA_PARSE_MODEL") or DEFAULT_QWEN_MODEL).strip()
+
+    content_blocks: List[Dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                "Extract all text, headings, key-value metrics, and markdown tables faithfully "
+                "from this document. Do not summarize or invent values."
+            ),
+        }
+    ]
+    for url in image_urls:
+        content_blocks.append({"type": "image_url", "image_url": {"url": url}})
+
+    payload: Dict[str, Any] = {
+        "model": chosen_model,
+        "messages": [{"role": "user", "content": content_blocks}],
+        "max_tokens": 2048,
+        "temperature": 0.2,
+        "top_p": 1.0,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+    }
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    last_err = ""
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(chat_url, headers=headers, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+            extracted = str(msg.get("content") or "").strip()
+            if extracted:
+                return {
+                    "extracted_text": extracted,
+                    "_status": "ok_qwen_parse",
+                    "_format": mime_type,
+                    "_source_file": filename,
+                }
+            last_err = "Qwen returned empty message.content."
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{type(exc).__name__}: {exc}"
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+
+    return {
+        "extracted_text": local_text,
+        "_status": "qwen_parse_error",
+        "_error": last_err,
+        "_format": mime_type,
+        "_source_file": filename,
+    }
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -42,16 +186,37 @@ def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
                 with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                     tmp.write(body_bytes)
                     tmp_path = Path(tmp.name)
-                extracted = _parse_via_nvidia_nim(tmp_path, api_key)
+                parsed_doc = parse_document_with_qwen(
+                    doc_bytes=body_bytes,
+                    filename=filename,
+                    mime_type="application/pdf",
+                    api_key=api_key,
+                )
+                extracted = str(parsed_doc.get("extracted_text") or "")
+                status = str(parsed_doc.get("_status") or "")
+                if extracted or status.startswith("ok_"):
+                    return (
+                        {
+                            "_source_url": target_url,
+                            "_source_file": filename,
+                            "_format": "pdf",
+                            "_sha256": sha256,
+                            "_status": status,
+                            "extracted_text": extracted,
+                        },
+                        f"Parsed PDF from {target_url} via {status}.",
+                    )
+                err = str(parsed_doc.get("_error") or "Qwen PDF parse returned empty content.")
                 return (
                     {
                         "_source_url": target_url,
                         "_source_file": filename,
                         "_format": "pdf",
                         "_sha256": sha256,
-                        "extracted_text": extracted,
+                        "_status": status or "pdf_parse_error",
+                        "_error": err,
                     },
-                    f"Parsed PDF from {target_url} via nemotron-3.5-parse.",
+                    f"PDF parse failed for {target_url}: {err}",
                 )
             except Exception as exc:
                 return (
@@ -76,7 +241,7 @@ def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
                 "_sha256": sha256,
                 "_status": "awaiting_nvidia_api_key",
             },
-            f"PDF fetched from {target_url} (set NVIDIA_API_KEY to parse via nemotron-3.5-parse).",
+            f"PDF fetched from {target_url} (set NVIDIA_API_KEY to parse via qwen/qwen4-35b-a3b).",
         )
 
     text = body_bytes.decode("utf-8", errors="replace")
@@ -91,40 +256,20 @@ def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
 
 
 def _parse_via_nvidia_nim(file_path: Path, api_key: str) -> str:
-    """Send an image or single-page PDF to nvidia/nemotron-3.5-parse via multipart/form-data."""
-    boundary = "----UESPBoundary7MA4YWxkTrZu0gW"
-    mime = "application/pdf" if file_path.suffix.lower() == ".pdf" else "image/jpeg"
-    if file_path.suffix.lower() == ".png":
+    """Parse an image or PDF via Qwen4-35B-A3B (preserving legacy helper signature)."""
+    suffix = file_path.suffix.lower()
+    mime = "application/pdf" if suffix == ".pdf" else "image/jpeg"
+    if suffix == ".png":
         mime = "image/png"
-
-    file_bytes = file_path.read_bytes()
-    options_json = json.dumps({"decoding": {"max_output_tokens": 1024}})
-
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="document"; filename="{file_path.name}"\r\n'
-        f"Content-Type: {mime}\r\n\r\n"
-    ).encode("utf-8") + file_bytes + (
-        f"\r\n--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="options"\r\n'
-        f"Content-Type: application/json\r\n\r\n"
-        f"{options_json}\r\n"
-        f"--{boundary}--\r\n"
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        os.environ.get("NVIDIA_PARSE_URL", DEFAULT_PARSE_URL),
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        method="POST",
+    parsed_doc = parse_document_with_qwen(
+        doc_bytes=file_path.read_bytes(),
+        filename=file_path.name,
+        mime_type=mime,
+        api_key=api_key,
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-        return str(result.get("content", result))
+    if parsed_doc.get("_error") and not parsed_doc.get("extracted_text"):
+        raise RuntimeError(str(parsed_doc["_error"]))
+    return str(parsed_doc.get("extracted_text", ""))
 
 
 def _load_csv(file_path: Path) -> Dict[str, Any]:
@@ -193,7 +338,7 @@ def ingest_node_input(raw_input: str) -> Tuple[Dict[str, Any], str]:
         if not api_key:
             return (
                 {"_source_file": path.name, "_status": "awaiting_nvidia_api_key"},
-                f"Binary document '{path.name}' queued (set NVIDIA_API_KEY to parse via nemotron-3.5-parse).",
+                f"Binary document '{path.name}' queued (set NVIDIA_API_KEY to parse via qwen/qwen4-35b-a3b).",
             )
         extracted = _parse_via_nvidia_nim(path, api_key)
         return {"_source_file": path.name, "extracted_text": extracted}, extracted
