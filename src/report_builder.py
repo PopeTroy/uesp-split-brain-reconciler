@@ -66,7 +66,62 @@ def _sanitize_advisory(text: str) -> str:
 
 
 def _load_report(json_path: Path) -> Dict[str, Any]:
-    return json.loads(json_path.read_text(encoding="utf-8"))
+    if not json_path.exists():
+        return {
+            "diagnostic": {
+                "session_id": "MISSING_REPORT",
+                "band": "PARSE_ERROR",
+                "recommended_action": "INSPECT_UPSTREAM_CLI",
+                "audit_hash": "0000000000000000",
+                "ugpe": {},
+                "rates": {},
+                "conflicting_keys": {},
+            },
+            "nim_advisory": {
+                "status": "error",
+                "model": "N/A",
+                "reason": f"Report file not found: {json_path}",
+            },
+        }
+
+    raw = json_path.read_text(encoding="utf-8-sig").strip()
+    if not raw:
+        return {
+            "diagnostic": {
+                "session_id": "EMPTY_REPORT",
+                "band": "PARSE_ERROR",
+                "recommended_action": "INSPECT_UPSTREAM_CLI",
+                "audit_hash": "0000000000000000",
+                "ugpe": {},
+                "rates": {},
+                "conflicting_keys": {},
+            },
+            "nim_advisory": {
+                "status": "error",
+                "model": "N/A",
+                "reason": f"Report JSON was empty (0 bytes): {json_path}",
+            },
+        }
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {
+            "diagnostic": {
+                "session_id": "INVALID_JSON",
+                "band": "PARSE_ERROR",
+                "recommended_action": "INSPECT_UPSTREAM_CLI",
+                "audit_hash": "0000000000000000",
+                "ugpe": {},
+                "rates": {},
+                "conflicting_keys": {},
+            },
+            "nim_advisory": {
+                "status": "error",
+                "model": "N/A",
+                "reason": f"Invalid JSON in {json_path}: {exc} | Head: {raw[:200]!r}",
+            },
+        }
 
 
 def _styled_table(data: List[List[str]], col_widths: List[float]) -> Table:
