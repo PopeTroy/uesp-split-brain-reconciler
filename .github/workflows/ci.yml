@@ -90,12 +90,11 @@ jobs:
             --context "$INGEST_CONTEXT"
             --strategy "$INGEST_STRATEGY"
             --session-id "$INGEST_SESSION_ID"
-            --out reconciliation_report.json
           )
           if [ "$INGEST_ADVISE" = "true" ]; then
             ARGS+=(--advise)
           fi
-          python -m src.cli "${ARGS[@]}"
+          python -m src.cli "${ARGS[@]}" > reconciliation_report.json
       - name: Verify report JSON before rendering
         if: always()
         run: |
