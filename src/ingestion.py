@@ -15,9 +15,42 @@ try:
 except ImportError:  # pragma: no cover
     requests = None  # type: ignore
 
+try:
+    from src.moe_shards import parse_sections_across_moe  # type: ignore
+except ImportError:  # pragma: no cover
+    parse_sections_across_moe = None  # type: ignore
+
 DEFAULT_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_QWEN_MODEL = "qwen/qwen4-35b-a3b"
 DEFAULT_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
+SHARD_THRESHOLD_CHARS = 2400
+
+
+def _maybe_shard_extracted_text(text: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Route long extracted_text payloads through section-sharded MoE workers."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= SHARD_THRESHOLD_CHARS or parse_sections_across_moe is None:
+        return payload
+
+    try:
+        sharded = parse_sections_across_moe(cleaned)
+    except Exception as exc:  # noqa: BLE001
+        payload["_moe_shard_error"] = f"{type(exc).__name__}: {exc}"
+        return payload
+
+    sections = sharded.get("sections") or []
+    merged = str(sharded.get("merged_text") or "").strip()
+    if sections:
+        payload["_moe_sharded"] = True
+        payload["_moe_subject"] = sharded.get("subject", "general")
+        payload["_moe_sections"] = sections
+        if sharded.get("errors"):
+            payload["_moe_shard_errors"] = sharded["errors"]
+        if merged:
+            payload["sharded_extracted_text"] = merged
+    elif sharded.get("skipped_reason"):
+        payload["_moe_shard_skipped"] = sharded["skipped_reason"]
+    return payload
 
 
 def _local_pdf_text_fallback(pdf_bytes: bytes) -> str:
@@ -65,12 +98,15 @@ def parse_document_with_qwen(
     if mime_type == "application/pdf":
         local_text = _local_pdf_text_fallback(doc_bytes)
         if len(local_text) >= 40:
-            return {
-                "extracted_text": local_text,
-                "_status": "ok_local_pypdf",
-                "_format": "pdf",
-                "_source_file": filename,
-            }
+            return _maybe_shard_extracted_text(
+                local_text,
+                {
+                    "extracted_text": local_text,
+                    "_status": "ok_local_pypdf",
+                    "_format": "pdf",
+                    "_source_file": filename,
+                },
+            )
         b64_images = _render_pdf_pages_to_png_base64(doc_bytes)
         image_urls = [f"data:image/png;base64,{b64}" for b64 in b64_images]
     else:
@@ -80,22 +116,28 @@ def parse_document_with_qwen(
 
     key = (api_key or os.environ.get("NVIDIA_API_KEY", "")).strip()
     if not key:
-        return {
-            "extracted_text": local_text,
-            "_status": "awaiting_nvidia_api_key",
-            "_error": "No local text found and NVIDIA_API_KEY is not set.",
-            "_format": mime_type,
-            "_source_file": filename,
-        }
+        return _maybe_shard_extracted_text(
+            local_text,
+            {
+                "extracted_text": local_text,
+                "_status": "awaiting_nvidia_api_key",
+                "_error": "No local text found and NVIDIA_API_KEY is not set.",
+                "_format": mime_type,
+                "_source_file": filename,
+            },
+        )
 
     if not image_urls:
-        return {
-            "extracted_text": local_text,
-            "_status": "pdf_parse_error",
-            "_error": "PDF has no extractable text and could not be rendered to images for Qwen.",
-            "_format": "pdf",
-            "_source_file": filename,
-        }
+        return _maybe_shard_extracted_text(
+            local_text,
+            {
+                "extracted_text": local_text,
+                "_status": "pdf_parse_error",
+                "_error": "PDF has no extractable text and could not be rendered to images for Qwen.",
+                "_format": "pdf",
+                "_source_file": filename,
+            },
+        )
 
     chat_url = f"{(base_url or os.environ.get('NVIDIA_BASE_URL') or 'https://integrate.api.nvidia.com/v1').rstrip('/')}/chat/completions"
     chosen_model = (model or os.environ.get("NVIDIA_PARSE_MODEL") or DEFAULT_QWEN_MODEL).strip()
@@ -146,25 +188,31 @@ def parse_document_with_qwen(
             msg = ((data.get("choices") or [{}])[0]).get("message") or {}
             extracted = str(msg.get("content") or "").strip()
             if extracted:
-                return {
-                    "extracted_text": extracted,
-                    "_status": "ok_qwen_parse",
-                    "_format": mime_type,
-                    "_source_file": filename,
-                }
+                return _maybe_shard_extracted_text(
+                    extracted,
+                    {
+                        "extracted_text": extracted,
+                        "_status": "ok_qwen_parse",
+                        "_format": mime_type,
+                        "_source_file": filename,
+                    },
+                )
             last_err = "Qwen returned empty message.content."
         except Exception as exc:  # noqa: BLE001
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt < retries:
                 time.sleep(2 ** attempt)
 
-    return {
-        "extracted_text": local_text,
-        "_status": "qwen_parse_error",
-        "_error": last_err,
-        "_format": mime_type,
-        "_source_file": filename,
-    }
+    return _maybe_shard_extracted_text(
+        local_text,
+        {
+            "extracted_text": local_text,
+            "_status": "qwen_parse_error",
+            "_error": last_err,
+            "_format": mime_type,
+            "_source_file": filename,
+        },
+    )
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -208,15 +256,27 @@ def _fetch_url(raw_url: str) -> Tuple[Dict[str, Any], str]:
                 extracted = str(parsed_doc.get("extracted_text") or "")
                 status = str(parsed_doc.get("_status") or "")
                 if extracted or status.startswith("ok_"):
+                    record: Dict[str, Any] = {
+                        "_source_url": target_url,
+                        "_source_file": filename,
+                        "_format": "pdf",
+                        "_sha256": sha256,
+                        "_status": status,
+                        "extracted_text": extracted,
+                    }
+                    for k in (
+                        "_moe_sharded",
+                        "_moe_subject",
+                        "_moe_sections",
+                        "_moe_shard_errors",
+                        "_moe_shard_error",
+                        "_moe_shard_skipped",
+                        "sharded_extracted_text",
+                    ):
+                        if k in parsed_doc:
+                            record[k] = parsed_doc[k]
                     return (
-                        {
-                            "_source_url": target_url,
-                            "_source_file": filename,
-                            "_format": "pdf",
-                            "_sha256": sha256,
-                            "_status": status,
-                            "extracted_text": extracted,
-                        },
+                        record,
                         f"Parsed PDF from {target_url} via {status}.",
                     )
                 err = str(parsed_doc.get("_error") or "Qwen PDF parse returned empty content.")
@@ -282,7 +342,7 @@ def _parse_via_nvidia_nim(file_path: Path, api_key: str) -> str:
     )
     if parsed_doc.get("_error") and not parsed_doc.get("extracted_text"):
         raise RuntimeError(str(parsed_doc["_error"]))
-    return str(parsed_doc.get("extracted_text", ""))
+    return str(parsed_doc.get("sharded_extracted_text") or parsed_doc.get("extracted_text", ""))
 
 
 def _load_csv(file_path: Path) -> Dict[str, Any]:
@@ -354,7 +414,15 @@ def ingest_node_input(raw_input: str) -> Tuple[Dict[str, Any], str]:
                 f"Binary document '{path.name}' queued (set NVIDIA_API_KEY to parse via qwen/qwen4-35b-a3b).",
             )
         extracted = _parse_via_nvidia_nim(path, api_key)
-        return {"_source_file": path.name, "extracted_text": extracted}, extracted
+        payload = _maybe_shard_extracted_text(
+            extracted,
+            {"_source_file": path.name, "extracted_text": extracted},
+        )
+        return payload, extracted
 
     text = path.read_text(encoding="utf-8", errors="replace")
-    return {"_source_file": path.name, "extracted_text": text}, text
+    payload = _maybe_shard_extracted_text(
+        text,
+        {"_source_file": path.name, "extracted_text": text},
+    )
+    return payload, text
